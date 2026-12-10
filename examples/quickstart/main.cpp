@@ -41,15 +41,16 @@
 namespace cfg {
     // Simulation
     constexpr float TIMESTEP_MS    = 1.0f;    // integration step
-    constexpr float DURATION_MS    = 1000.0f; // biological time to simulate
+    constexpr float DURATION_MS    = 10000.0f; // biological time to simulate
     constexpr unsigned SEED        = 42;      // reproducible wiring
     constexpr bool  USE_CUDA       = true;    // false = run on CPU, true = run membranes on the GPU
 
     // Network
-    constexpr int   INPUT_NEURONS  = 500;     // layer 1 size
-    constexpr int   OUTPUT_NEURONS = 500;     // layer 2 size
+    constexpr int   INPUT_NEURONS  = 5000;      // layer 1 size
+    constexpr int   OUTPUT_NEURONS = 5000;      // layer 2 size
+    constexpr int   INHIBITORY_NEURONS = 1000;  // layer 3 size
     constexpr int   FAN_OUT        = 200;     // synapses per input neuron
-    constexpr float SYN_WEIGHT     = 0.30f;   // initial excitatory synaptic weight
+    constexpr float SYN_WEIGHT     = 0.20f;   // initial excitatory synaptic weight
     constexpr float INPUT_RATE_HZ  = 20.0f;   // spontaneous firing rate of the input layer
     constexpr int   MONITOR_ID     = 500;     // neuron whose membrane potential we trace
 
@@ -119,7 +120,10 @@ int main(int argc, char* argv[]) {
 
     // Keep raw handles
     std::vector<AxonType*> inputAxons;   inputAxons.reserve(cfg::INPUT_NEURONS);
-    std::vector<SomaType*> outputSomata;  outputSomata.reserve(cfg::OUTPUT_NEURONS);
+    std::vector<SomaType*> outputSomata; outputSomata.reserve(cfg::OUTPUT_NEURONS);
+    std::vector<AxonType*> outputAxons;  outputAxons.reserve(cfg::OUTPUT_NEURONS);
+    std::vector<SomaType*> inhibSomata;  inhibSomata.reserve(cfg::INHIBITORY_NEURONS);
+    std::vector<AxonType*> inhibAxons;  inhibAxons.reserve(cfg::INHIBITORY_NEURONS);
     NeuronType* monitored = nullptr;
 
     // Layer 1
@@ -135,6 +139,18 @@ int main(int argc, char* argv[]) {
     for (int i = 0; i < cfg::OUTPUT_NEURONS; ++i) {
         auto& n = addNeuron(net, id, "Output", 0.0f);
         outputSomata.push_back(&n.soma());
+        outputAxons.push_back(&n.axon());
+        if (id == cfg::MONITOR_ID) monitored = &n;
+        ++id;
+    }
+
+    // Layer 3 (Inh)
+    for (int i = 0; i < cfg::INHIBITORY_NEURONS; ++i) {
+        auto& n = addNeuron(net, id, "Inhibitory", 0.0f);
+        inhibSomata.push_back(&n.soma());
+        auto& axon = n.axon();
+        axon.setInhibitory();
+        inhibAxons.push_back(&axon);
         if (id == cfg::MONITOR_ID) monitored = &n;
         ++id;
     }
@@ -146,12 +162,18 @@ int main(int argc, char* argv[]) {
     // Connect input -> output
     // Each input axon makes fan-out STDP synapses onto randomly chosen output somata
     std::mt19937 gen(cfg::SEED);
-    std::vector<int> targets(cfg::OUTPUT_NEURONS);
-    std::iota(targets.begin(), targets.end(), 0);
+
+    std::vector<int> targetsOutput(cfg::OUTPUT_NEURONS);
+    std::vector<int> targetsInhib(cfg::INHIBITORY_NEURONS);
+    std::vector<int> targetsInhibOut(cfg::OUTPUT_NEURONS);
+    std::iota(targetsOutput.begin(), targetsOutput.end(), 0);
+    std::iota(targetsInhib.begin(), targetsInhib.end(), 0);
+    std::iota(targetsInhibOut.begin(), targetsInhibOut.end(), 0);
+
 
     long synapses = 0;
     for (auto* axon : inputAxons) {
-        std::shuffle(targets.begin(), targets.end(), gen);   // pick distinct targets
+        std::shuffle(targetsOutput.begin(), targetsOutput.end(), gen);       // pick distinct targets
         axon->reserveOutputs<AxoSomaticSynapseType>(cfg::FAN_OUT);
 
         // Per-axon pre-rule
@@ -161,7 +183,77 @@ int main(int argc, char* argv[]) {
             : axon->emplaceProcess<STDPPreRule>(*axon, /*jump*/ 1.0f, cfg::STDP_TAU_MS);
 
         for (int k = 0; k < cfg::FAN_OUT; ++k) {
-            auto* soma = outputSomata[targets[k]];
+            auto* soma = outputSomata[targetsOutput[k]];
+
+            auto& syn = axon->emplaceOutput<AxoSomaticSynapseType>(*soma);
+            syn.setWeight(cfg::SYN_WEIGHT);
+            syn.setDelay(0.0f);
+            syn.setLearningRate(cfg::LEARNING_RATE);
+            syn.setMinWeight(0.0f);
+            syn.setMaxWeight(cfg::W_MAX);
+            syn.setWeightClip(true);
+
+            // Per-soma post-rule
+            // Whichever axon reaches it first instantiates it
+            auto& postRule = soma->hasProcess<STDPPostRule>()
+                ? soma->process<STDPPostRule>()
+                : soma->emplaceProcess<STDPPostRule>(*soma, /*jump*/ 1.0f, cfg::STDP_TAU_MS);
+
+            // Per-synapse connection-rule
+            // Ties pre- and post-rules together
+            syn.emplaceProcess<STDPConRule>(syn, *axon, *soma, preRule, postRule,
+                                            cfg::STDP_A_PLUS, cfg::STDP_A_MINUS,
+                                            cfg::STDP_MU, cfg::STDP_MU, cfg::W_MAX);
+            ++synapses;
+        }
+    }
+    for (auto* axon : outputAxons) {
+        std::shuffle(targetsInhib.begin(), targetsInhib.end(), gen);         // pick distinct targets
+        axon->reserveOutputs<AxoSomaticSynapseType>(cfg::FAN_OUT);
+
+        // Per-axon pre-rule
+        // Shared by all output synapses of the neuron
+        auto& preRule = axon->hasProcess<STDPPreRule>()
+            ? axon->process<STDPPreRule>()
+            : axon->emplaceProcess<STDPPreRule>(*axon, /*jump*/ 1.0f, cfg::STDP_TAU_MS);
+
+        for (int k = 0; k < cfg::FAN_OUT; ++k) {
+            auto* soma = outputSomata[targetsInhib[k]];
+
+            auto& syn = axon->emplaceOutput<AxoSomaticSynapseType>(*soma);
+            syn.setWeight(cfg::SYN_WEIGHT);
+            syn.setDelay(0.0f);
+            syn.setLearningRate(cfg::LEARNING_RATE);
+            syn.setMinWeight(0.0f);
+            syn.setMaxWeight(cfg::W_MAX);
+            syn.setWeightClip(true);
+
+            // Per-soma post-rule
+            // Whichever axon reaches it first instantiates it
+            auto& postRule = soma->hasProcess<STDPPostRule>()
+                ? soma->process<STDPPostRule>()
+                : soma->emplaceProcess<STDPPostRule>(*soma, /*jump*/ 1.0f, cfg::STDP_TAU_MS);
+
+            // Per-synapse connection-rule
+            // Ties pre- and post-rules together
+            syn.emplaceProcess<STDPConRule>(syn, *axon, *soma, preRule, postRule,
+                                            cfg::STDP_A_PLUS, cfg::STDP_A_MINUS,
+                                            cfg::STDP_MU, cfg::STDP_MU, cfg::W_MAX);
+            ++synapses;
+        }
+    }
+    for (auto* axon : inhibAxons) {
+        std::shuffle(targetsInhibOut.begin(), targetsInhibOut.end(), gen);   // pick distinct targets
+        axon->reserveOutputs<AxoSomaticSynapseType>(cfg::FAN_OUT);
+
+        // Per-axon pre-rule
+        // Shared by all output synapses of the neuron
+        auto& preRule = axon->hasProcess<STDPPreRule>()
+            ? axon->process<STDPPreRule>()
+            : axon->emplaceProcess<STDPPreRule>(*axon, /*jump*/ 1.0f, cfg::STDP_TAU_MS);
+
+        for (int k = 0; k < cfg::FAN_OUT; ++k) {
+            auto* soma = outputSomata[targetsInhibOut[k]];
 
             auto& syn = axon->emplaceOutput<AxoSomaticSynapseType>(*soma);
             syn.setWeight(cfg::SYN_WEIGHT);

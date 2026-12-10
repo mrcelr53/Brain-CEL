@@ -24,7 +24,7 @@
   "connections": {
     "input_to_E": {
       "fan_out": 160,
-      "weight": 0.25,
+      "weight": {"dist": "Normal", "mean": 0.5, "stddev": 0.3},
       "stdp": {
         "learning_rate": 0.01,
         "tau": 20.0,

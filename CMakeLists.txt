@@ -18,6 +18,11 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     message(STATUS "No build type set (Default: -03)")
 endif()
 
+# Compiler warnings
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    add_compile_options(-Wno-virtual-move-assign)
+endif()
+
 # Brain-CEL variables
 set(BRAINCEL_LOG_MAX_LEVEL 3)
 
@@ -73,4 +78,5 @@ add_subdirectory(examples/nestcompare)
 add_subdirectory(examples/ftcompare)
 add_subdirectory(examples/timingwindow)
 add_subdirectory(examples/quickstart)
+add_subdirectory(examples/homeostasis)
 

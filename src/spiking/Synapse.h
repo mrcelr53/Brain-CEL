@@ -116,6 +116,8 @@ public:
             return *stdpfRule_;
         } else if constexpr (std::is_same_v<ProcessType, CR_STDP>) {
             return *stdpRule_;
+        } else if constexpr (std::is_same_v<ProcessType, CR_iSTDPf>) {
+            return *istdpfRule_;
         } else {
             static_assert(false, "Unsupported ProcessType in Synapse::process");
         }
@@ -127,6 +129,8 @@ public:
             return *stdpfRule_;
         } else if constexpr (std::is_same_v<ProcessType, CR_STDP>) {
             return *stdpRule_;
+        } else if constexpr (std::is_same_v<ProcessType, CR_iSTDPf>) {
+            return *istdpfRule_;
         } else {
             static_assert(false, "Unsupported ProcessType in Synapse::process");
         }
@@ -138,6 +142,8 @@ public:
             return stdpfRule_.has_value();
         } else if constexpr (std::is_same_v<ProcessType, CR_STDP>) {
             return stdpRule_.has_value();
+        } else if constexpr (std::is_same_v<ProcessType, CR_iSTDPf>) {
+            return istdpfRule_.has_value();
         } else {
             return false;
         }
@@ -149,6 +155,8 @@ public:
             return stdpfRule_.has_value() && std::addressof(stdpfRule_.value()) == std::addressof(process);
         } else if constexpr (std::is_same_v<ProcessType, CR_STDP>) {
             return stdpRule_.has_value() && std::addressof(stdpRule_.value()) == std::addressof(process);
+        } else if constexpr (std::is_same_v<ProcessType, CR_STDP>) {
+            return istdpfRule_.has_value() && std::addressof(stdpRule_.value()) == std::addressof(process);
         } else {
             return false;
         }
@@ -157,6 +165,7 @@ public:
     size_t numProcesses() const {
         return (stdpfRule_.has_value() ? 1 : 0)
                + (stdpRule_.has_value()  ? 1 : 0);
+               + (istdpfRule_.has_value()  ? 1 : 0);
     }
 
     template <typename ProcessType, typename... Args>
@@ -167,6 +176,9 @@ public:
         } else if constexpr (std::is_same_v<ProcessType, CR_STDP>) {
             stdpRule_.emplace(this->host(), std::forward<Args>(args)...);
             return stdpRule_.value();
+        } else if constexpr (std::is_same_v<ProcessType, CR_iSTDPf>) {
+            istdpfRule_.emplace(this->host(), std::forward<Args>(args)...);
+            return istdpfRule_.value();
         } else {
             static_assert(false, "Unsupported ProcessType in Synapse::emplaceProcess");
         }
@@ -184,6 +196,8 @@ public:
             stdpfRule_.reset();
         } if constexpr (std::is_same_v<ProcessType, CR_STDP>) {
             stdpRule_.reset();
+        } if constexpr (std::is_same_v<ProcessType, CR_iSTDPf>) {
+            istdpfRule_.reset();
         } else {
             static_assert(false, "Unsupported ProcessType in Synapse::removeProcess");
         }
@@ -192,6 +206,7 @@ public:
     void clearProcesses() {
         stdpfRule_.reset();
         stdpRule_.reset();
+        istdpfRule_.reset();
     }
 
     template <typename F>
@@ -202,12 +217,16 @@ public:
         if (stdpRule_.has_value()) {
             std::invoke(std::forward<F>(func), stdpRule_.value());
         }
+        if (istdpfRule_.has_value()) {
+            std::invoke(std::forward<F>(func), istdpfRule_.value());
+        }
     }
 
     // Override updateProcesses to use direct dispatch (bypasses forEachProcess -> MixedStorage)
     void updateProcesses() {
         if (stdpfRule_.has_value()) stdpfRule_->update();
         if (stdpRule_.has_value()) stdpRule_->update();
+        if (istdpfRule_.has_value()) istdpfRule_->update();
     }
 
 
@@ -226,13 +245,16 @@ protected:
     __attribute__((always_inline)) void adapt() {
         if (stdpfRule_.has_value()) stdpfRule_->update();
         if (stdpRule_.has_value()) stdpRule_->update();
+        if (istdpfRule_.has_value()) istdpfRule_->update();
     }
 
 private:
     using CR_STDPf = ConnectionRule<SparseSTDPf, PreType, PostType, Synapse>;
     using CR_STDP = ConnectionRule<SparseSTDP, PreType, PostType, Synapse>;
+    using CR_iSTDPf = ConnectionRule<SparseSTDPfi, PreType, PostType, Synapse>;
     std::optional<CR_STDPf> stdpfRule_;
     std::optional<CR_STDP> stdpRule_;
+    std::optional<CR_iSTDPf> istdpfRule_;
 
     bool excitatory_ = true;
     bool clipWeight_ = true;

@@ -19,6 +19,7 @@ using json = nlohmann::json;
 #include <braincel/Metrics.h>
 #include <braincel/build.h>
 #include "spiking/Network.h"
+#include "core/Distribution.h"
 
 // Path to the (venv) Python interpreter, injected by CMake so matplotlib is found.
 #ifndef VENV_PYTHON
@@ -36,6 +37,8 @@ using ISTDPPostRule = PostRule<SparseSTDPfi, SomaType>;
 using ISTDPConRule  = ConnectionRule<SparseSTDPfi, AxonType, SomaType, AxoSomaticSynapseType>;
 
 enum Pop { INPUT = 0, EXC = 1, INH = 2 };
+
+static DistributionSampler sampler;
 
 static json loadJson(const std::string& path) {
     std::ifstream f(path);
@@ -68,7 +71,7 @@ static NeuronType& addNeuron(Network& net, int id, const std::string& pop, const
 // plasticity rule to each synapse (or nothing, for static synapses).
 template <typename Attach>
 static long connect(const std::vector<AxonType*>& src, const std::vector<SomaType*>& dst,
-                    int fanOut, float weight, float rate, std::mt19937& gen, Attach&& attach) {
+                    int fanOut, const json& weight, float rate, std::mt19937& gen, Attach&& attach) {
     std::vector<int> targets(dst.size());
     std::iota(targets.begin(), targets.end(), 0);
     fanOut = std::min<int>(fanOut, dst.size());
@@ -79,7 +82,9 @@ static long connect(const std::vector<AxonType*>& src, const std::vector<SomaTyp
         for (int k = 0; k < fanOut; ++k) {
             auto* soma = dst[targets[k]];
             auto& syn = axon->emplaceOutput<AxoSomaticSynapseType>(*soma);
-            syn.setWeight(weight);
+            // Distributions (e.g. Normal) can draw negative weights; STDP with mu > 0
+            // takes w^mu, so w < 0 turns into NaN and silences the network.
+            syn.setWeight(std::max(0.f, static_cast<float>(sampler.sample(weight, 0.25f))));
             syn.setDelay(0.0f);
             syn.setLearningRate(rate);   // 0 and no rule attached -> static
             syn.setMinWeight(0.0f);
@@ -102,6 +107,7 @@ static auto stdpAttach(const json& stdp) {
             ? soma.process<STDPPostRule>()
             : soma.emplaceProcess<STDPPostRule>(soma, /*jump*/ 1.0f, tau);
         syn.setMaxWeight(stdp.value("w_max", 1.f));
+        syn.setWeight(std::min(syn.weight(), stdp.value("w_max", 1.f)));   // sampled weight may exceed w_max
         syn.emplaceProcess<STDPConRule>(syn, axon, soma, preRule, postRule,
                                         stdp.value("a_plus", 1.f), stdp.value("a_minus", 1.f),
                                         stdp.value("mu", 0.f), stdp.value("mu", 0.f),
@@ -200,7 +206,7 @@ static void runOnce(int runId, const json& run, const json& build, const json& s
     const auto& iE  = con.at("I_to_E");
     const auto noRule = [](AxonType&, SomaType&, AxoSomaticSynapseType&) {};
     long synapses = 0;
-    synapses += connect(inAxons, eSomata, inE.value("fan_out", 160), inE.value("weight", 0.25f),
+    synapses += connect(inAxons, eSomata, inE.value("fan_out", 160), inE.at("weight"),
                         inE.at("stdp").value("learning_rate", 0.01f), gen, stdpAttach(inE.at("stdp")));
     synapses += connect(eAxons, iSomata, eI.value("fan_out", 50), eI.value("weight", 0.7f), 0.f, gen, noRule);
     if (plastic)
@@ -217,7 +223,13 @@ static void runOnce(int runId, const json& run, const json& build, const json& s
     };
 
     out.runs << runId << ',' << label << ',' << gInh << ',' << plastic << '\n';
-
+	
+	// Log initial weights
+	std::vector<float> wInit;
+	wInit.reserve(synapses);
+	for (auto* axon : inAxons) axon->forEachOutput([&](auto& syn) { wInit.push_back(syn.weight()); });
+	for (auto* axon : iAxons)  axon->forEachOutput([&](auto& syn) { wInit.push_back(syn.weight()); });
+	
     // --- SIMULATE ---
     net.setTimestep(dt);
     const int totalTicks = static_cast<int>(durMs / dt);
@@ -278,11 +290,15 @@ static void runOnce(int runId, const json& run, const json& build, const json& s
     const double elMs = std::chrono::duration<double, std::milli>(
         std::chrono::high_resolution_clock::now() - st).count();
 
-    for (auto* axon : inAxons)
-        axon->forEachOutput([&](auto& syn) { out.weights << runId << ",0," << syn.post().id() << ',' << syn.weight() << '\n'; });
-    for (auto* axon : iAxons)
-        axon->forEachOutput([&](auto& syn) { out.weights << runId << ",1," << syn.post().id() << ',' << syn.weight() << '\n'; });
-
+    size_t k = 0;
+	for (auto* axon : inAxons) {
+		axon->forEachOutput([&](auto& syn) {
+		    out.weights << runId << ",0," << syn.post().id() << ',' << wInit[k++] << ',' << syn.weight() << '\n'; });
+	}
+	for (auto* axon : iAxons) {
+		axon->forEachOutput([&](auto& syn) {
+		    out.weights << runId << ",1," << syn.post().id() << ',' << wInit[k++] << ',' << syn.weight() << '\n'; });
+	}
     Log::fields({
         {"run",      label},
         {"synapses", Log::count(synapses)},
@@ -319,7 +335,7 @@ int main(int argc, char* argv[]) {
     out.potential.open("homeostasis_potential.csv");
     out.potential << "run,time_ms,potential\n";
     out.weights.open("homeostasis_weights.csv");
-    out.weights << "run,inhibitory,target,w_final\n";
+    out.weights << "run,inhibitory,target,w_init,w_final\n";
 
     for (size_t r = 0; r < runs.size(); ++r) runOnce(static_cast<int>(r), runs[r], build, sim, out);
 
