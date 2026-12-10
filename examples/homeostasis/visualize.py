@@ -87,8 +87,8 @@ def visualize(out_path="homeostasis_summary.png"):
         s = run_series(r)
         return float(np.mean(s[key][s["time_ms"] >= t_max - STEADY_MS]))
 
-    fig = plt.figure(figsize=(16, 15), dpi=150, layout="constrained")
-    grid = fig.add_gridspec(4, 3, height_ratios=[1.1, 1, 1, 0.9])
+    fig = plt.figure(figsize=(16, 18.5), dpi=150, layout="constrained")
+    grid = fig.add_gridspec(5, 3, height_ratios=[1.1, 1, 1, 0.9, 0.9])
     fig.suptitle("Plastic inhibition (iSTDP) drives excitatory activity to the same equilibrium; "
                  "static inhibition does not", fontsize=14, weight="bold")
 
@@ -233,6 +233,65 @@ def visualize(out_path="homeostasis_summary.png"):
     style(ax, "K  Membrane potential of one E neuron (last 200 ms)")
     ax.set_xlabel("time [s]"); ax.set_ylabel("voltage [mV]")
     ax.legend(fontsize=8)
+
+    # --- L/M/N: weight distributions, before vs. after ---
+    # "before" comes from a w_init column in homeostasis_weights.csv if present;
+    # without it only I->E has a known start (all synapses at g0).
+    has_init = "w_init" in weights.dtype.names
+
+    def w_sel(r, inhibitory, key):
+        return weights[key][(weights["run"] == r) & (weights["inhibitory"] == inhibitory)]
+
+    def w_before(r, inhibitory):
+        if has_init:
+            return w_sel(r, inhibitory, "w_init")
+        return np.full(1, info[r]["g0"]) if inhibitory else None
+
+    def w_bins(arrays, log=False, n=45):
+        v = np.concatenate([a for a in arrays if a is not None and a.size])
+        if log:
+            pos = v[v > 0]
+            return np.geomspace(pos.min() * 0.8, pos.max() * 1.25, n)
+        pad = 0.02 * np.ptp(v) or 0.5
+        return np.linspace(v.min() - pad, v.max() + pad, n)
+
+    def draw_before(ax, before, bins, color, label):
+        if before is None:
+            ax.text(0.97, 0.95, "no w_init column", transform=ax.transAxes, ha="right",
+                    va="top", fontsize=8, color="0.4")
+        elif np.ptp(before) == 0:       # all synapses start at the same value
+            ax.axvline(before[0], color=color, ls="--", lw=1.6, label=label)
+        else:
+            ax.hist(np.clip(before, bins[0], bins[-1]), bins=bins, histtype="step",
+                    color=color, ls="--", lw=1.6, label=label)
+
+    refs = [r for r in (ref_s, ref_p) if r is not None]
+    exc_sets = {r: (w_before(r, 0), w_sel(r, 0, "w_final")) for r in refs}
+    if exc_sets:
+        bins = w_bins([a for pair in exc_sets.values() for a in pair])
+    for k, r in enumerate((ref_s, ref_p)):
+        if r is None:
+            continue
+        ax = fig.add_subplot(grid[4, k])
+        before, after = exc_sets[r]
+        ax.hist(after, bins=bins, histtype="stepfilled", alpha=0.5, color=E_COLOR, label="after")
+        draw_before(ax, before, bins, "0.3", "before")
+        style(ax, f"{'LM'[k]}  Input→E weights, before vs. after ({info[r]['label']})")
+        ax.set_xlabel("weight"); ax.set_ylabel("synapses")
+        ax.legend(fontsize=8, loc="upper center")
+
+    ax = fig.add_subplot(grid[4, 2])
+    if plastic_ids:
+        inh_sets = {r: (w_before(r, 1), w_sel(r, 1, "w_final")) for r in plastic_ids}
+        bins = w_bins([a for pair in inh_sets.values() for a in pair], log=True)
+        for r, (before, after) in inh_sets.items():
+            ax.hist(np.clip(after, bins[0], bins[-1]), bins=bins, histtype="stepfilled",
+                    alpha=0.4, color=info[r]["color"], label=info[r]["label"])
+            draw_before(ax, before, bins, info[r]["color"], None)
+        ax.set_xscale("log")
+        ax.legend(fontsize=8, title="filled: after   dashed: before", title_fontsize=8)
+    style(ax, "N  I→E weights, before vs. after (iSTDP runs)")
+    ax.set_xlabel("weight"); ax.set_ylabel("synapses")
 
     out = Path(out_path)
     fig.savefig(out, dpi=150, facecolor="white")
